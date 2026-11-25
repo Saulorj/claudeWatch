@@ -160,11 +160,20 @@ def api_breakdown(conn, qs):
 
 def api_issues(conn, qs):
     start, _, _ = _range(qs)
+    end = db.now_ms() + 1
+    # Janela de horário (clique numa barra do gráfico de tempo): só eventos dentro dela
+    try:
+        if qs.get("from"):
+            start = max(start, int(qs["from"]))
+        if qs.get("to"):
+            end = int(qs["to"])
+    except ValueError:
+        pass
     status = qs.get("status", "open")
     fsql, fargs = _filters(qs, errors_only=qs.get("errors_only") == "1")  # a lista mostra os warnings também
     sql = ("SELECT i.*, COUNT(e.id) AS range_count, MAX(e.ts) AS range_last FROM issues i "
-           "JOIN events e ON e.fingerprint = i.fingerprint AND e.ts >= ? WHERE 1=1" + fsql)
-    args = [start] + fargs
+           "JOIN events e ON e.fingerprint = i.fingerprint AND e.ts >= ? AND e.ts < ? WHERE 1=1" + fsql)
+    args = [start, end] + fargs
     if status != "all":
         sql += " AND i.status = ?"
         args.append(status)

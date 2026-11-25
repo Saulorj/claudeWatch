@@ -172,18 +172,39 @@ function renderTimeline(data) {
     footer: (items) => (items.length ? `Total: ${nf.format(items.reduce((a, i) => a + i.parsed.y, 0))}` : ""),
   };
   opts.plugins.tooltip.filter = (item) => item.parsed.y > 0;
-  opts.onClick = (_, els) => {
-    if (!els.length) return;
-    const name = data.series[els[0].datasetIndex].name;
-    if (name !== "Outros") setFilter("service", name);
+  opts.plugins.tooltip.callbacks.afterFooter = (items) =>
+    (!items.length ? "" : state.win?.start === data.labels[items[0].dataIndex] ? "clique para limpar o filtro" : "clique para ver as issues deste horário");
+  // Clique na barra: a lista de issues mostra só o que aconteceu naquele horário
+  // (e, se acertou um pedaço da pilha, só daquele serviço).
+  opts.onClick = (e, _els, chart) => {
+    const col = chart.getElementsAtEventForMode(e.native, "index", { intersect: false }, true)[0];
+    if (!col) return;
+    const hit = chart.getElementsAtEventForMode(e.native, "point", { intersect: true }, true)[0];
+    const name = hit ? data.series[hit.datasetIndex]?.name : null;
+    const svc = name && name !== "Outros" ? name : null;
+    const start = data.labels[col.index];
+    if (state.win?.start === start && (!svc || state.service === svc)) {
+      state.win = null;
+      if (svc && state.win_service) state.service = "";
+      state.win_service = false;
+    } else {
+      state.win_service = !!svc && state.service !== svc;   // serviço escolhido por este clique: sai junto ao limpar
+      state.win = { start, end: start + data.bucket_ms };
+      if (svc) state.service = svc;
+      state.scrollToIssues = true;
+    }
+    loadAll();
   };
+  // horário selecionado em destaque; os outros esmaecidos (continuam clicáveis)
+  const selIdx = state.win ? data.labels.indexOf(state.win.start) : -1;
+  const shade = (color) => (selIdx < 0 ? color : data.labels.map((_, i) => (i === selIdx ? color : withAlpha(color, "40"))));
   upsertChart("timeline", "timelineChart", {
     type: "bar",
     data: {
       labels: bucketLabels(data.labels),
       datasets: data.series.map((s) => ({
         label: `${s.name} (${nf.format(s.total)})`, data: s.data,
-        backgroundColor: serviceColor(s.name), borderColor: surface,
+        backgroundColor: shade(serviceColor(s.name)), borderColor: surface,
         borderWidth: { top: 2, bottom: 0, left: 0, right: 0 }, borderSkipped: false,
         barPercentage: 0.92, categoryPercentage: 0.92,
       })),
@@ -216,7 +237,13 @@ function hbar(key, canvasId, rows, labelOf, onPick, selected) {
     x: { stacked, beginAtZero: true, grid: { color: css("--grid") }, border: { display: false }, ticks: { color: css("--muted"), precision: 0, font: { size: 11 } } },
     y: { stacked, grid: { display: false }, border: { color: css("--axis") }, ticks: { color: css("--ink-2"), font: { size: 12 }, callback(v) { const s = this.getLabelForValue(v); return s.length > 42 ? s.slice(0, 41) + "…" : s; } } },
   };
-  opts.onClick = (_, els) => els.length && onPick(rows[els[0].index]);
+  // pega o pedaço exato clicado (erro vermelho ou warning amarelo); fora da barra, vale a linha inteira
+  opts.onClick = (e, els, chart) => {
+    const hit = chart.getElementsAtEventForMode(e.native, "point", { intersect: true }, true)[0] || els[0];
+    if (!hit) return;
+    state.scrollToIssues = true;
+    onPick(rows[hit.index], stacked && hit.datasetIndex === 1);
+  };
   opts.onHover = (e, els) => { if (e.native) e.native.target.style.cursor = els.length ? "pointer" : "default"; };
   upsertChart(key, canvasId, {
     type: "bar",
@@ -228,7 +255,14 @@ function hbar(key, canvasId, rows, labelOf, onPick, selected) {
 function renderBreakdown(data) {
   state.knownServices = [...new Set([...(state.knownServices || []), ...data.services.map((s) => s.name)])];
   $("servicesBox").style.height = `${Math.max(140, data.services.length * 26 + 64)}px`;
-  hbar("services", "servicesChart", data.services, (r) => r.name, (r) => setFilter("service", r.name), state.service);
+  hbar("services", "servicesChart", data.services, (r) => r.name, (r, warn) => {
+    // clique no pedaço amarelo: só os warnings daquele serviço
+    if (!warn) return setFilter("service", r.name);
+    const same = state.service === r.name && state.category === "warning";
+    state.service = same ? "" : r.name;
+    state.category = same ? "" : "warning";
+    loadAll();
+  }, state.service);
   hbar("categories", "categoriesChart", data.categories, (r) => `${CATEGORY_ICONS[r.name] || ""} ${r.label}`.trim(), (r) => setFilter("category", r.name), state.category);
 
   const sel = $("serviceFilter");
@@ -313,7 +347,7 @@ async function loadAll() {
     const [summary, timeline, breakdown, issues, alarms] = await Promise.all([
       api(`/api/summary?${qs()}`, { signal }), api(`/api/timeline?${qs()}`, { signal }),
       api(`/api/breakdown?${qs()}`, { signal }),
-      api(`/api/issues?${qs({ status: state.status, q: state.q, sort: state.sort })}`, { signal }),
+      api(`/api/issues?${issuesQs()}`, { signal }),
       api("/api/alarms", { signal }),
     ]);
     if (seq !== loadSeq) return;
@@ -321,6 +355,12 @@ async function loadAll() {
     renderTimeline(timeline);
     renderBreakdown(breakdown);
     renderIssues(issues);
+    if (state.scrollToIssues) {
+      // clique num gráfico: leva até a lista filtrada, se ela estiver fora da tela
+      state.scrollToIssues = false;
+      const card = $("issuesCard");
+      if (card.getBoundingClientRect().top > window.innerHeight - 120) card.scrollIntoView({ behavior: "smooth", block: "start" });
+    }
     renderAlarms(alarms);
     $("lastRefresh").textContent = `painel atualizado às ${fmtTime(Date.now(), false)}`;
     if (state.issue) loadIssue(state.issue, false);
@@ -337,10 +377,12 @@ function loadIssuesOnly() {
   clearTimeout(searchTimer);
   searchTimer = setTimeout(async () => {
     const seq = ++issuesSeq;
-    const data = await api(`/api/issues?${qs({ status: state.status, q: state.q, sort: state.sort })}`);
+    const data = await api(`/api/issues?${issuesQs()}`);
     if (seq === issuesSeq) renderIssues(data);
   }, 200);
 }
+// Lista de issues: filtros da tela + horário escolhido no gráfico de tempo (se houver)
+const issuesQs = () => qs({ status: state.status, q: state.q, sort: state.sort, from: state.win?.start, to: state.win?.end });
 // Clicar no item já filtrado limpa o filtro; clicar em outro troca.
 function setFilter(key, value) {
   state[key] = state[key] === value ? "" : value;
@@ -353,10 +395,22 @@ const categoryPill = (key, label) =>
   `<span class="pill cat-${esc(key)}" title="${key === "warning" ? "Aviso: aparece aqui, mas não conta nas estatísticas de erro" : esc(label)}">${CATEGORY_ICONS[key] || "•"} ${esc(label)}</span>`;
 function renderActiveFilters() {
   const chips = [];
+  if (state.win) {
+    const long = state.range === "7d" || state.range === "30d";
+    chips.push(`<button class="chip filter" data-clear="win" title="Remover filtro de horário">Horário: ${fmtTime(state.win.start, long)} – ${fmtTime(state.win.end, long)}<span class="x">✕</span></button>`);
+  }
   if (state.service) chips.push(`<button class="chip filter" data-clear="service" title="Remover filtro">Serviço: ${esc(state.service)}<span class="x">✕</span></button>`);
   if (state.category) chips.push(`<button class="chip filter" data-clear="category" title="Remover filtro">Categoria: ${esc(CATEGORY_LABELS[state.category] || state.category)}<span class="x">✕</span></button>`);
   if (chips.length > 1) chips.push(`<button class="chip" data-clear="all">limpar tudo</button>`);
   $("activeFilters").innerHTML = chips.join("");
+  // repete os filtros em cima da lista, para ficar claro por que ela mostra só aquilo
+  $("issuesFilters").innerHTML = chips.join("");
+}
+function clearFilter(key) {
+  if (key === "all" || key === "service") state.service = "";
+  if (key === "all" || key === "category") state.category = "";
+  if (key === "all" || key === "win") { state.win = null; state.win_service = false; }
+  loadAll();
 }
 
 // ------------------------------------------------------------------ status da coleta
@@ -723,6 +777,7 @@ function bind() {
   $("rangeSeg").addEventListener("click", (e) => {
     const b = e.target.closest("button"); if (!b) return;
     state.range = b.dataset.range;
+    state.win = null;   // o horário escolhido era de outra escala de tempo
     store.set("range", state.range);
     document.querySelectorAll("#rangeSeg button").forEach((x) => x.classList.toggle("active", x === b));
     loadAll();
@@ -735,13 +790,12 @@ function bind() {
   });
   $("serviceFilter").addEventListener("change", (e) => { state.service = e.target.value; loadAll(); });
   $("categoryFilter").addEventListener("change", (e) => { state.category = e.target.value; loadAll(); });
-  $("activeFilters").addEventListener("click", (e) => {
-    const key = e.target.closest("[data-clear]")?.dataset.clear;
-    if (!key) return;
-    if (key === "all" || key === "service") state.service = "";
-    if (key === "all" || key === "category") state.category = "";
-    loadAll();
-  });
+  for (const id of ["activeFilters", "issuesFilters"]) {
+    $(id).addEventListener("click", (e) => {
+      const key = e.target.closest("[data-clear]")?.dataset.clear;
+      if (key) clearFilter(key);
+    });
+  }
   $("search").addEventListener("input", (e) => { state.q = e.target.value.trim(); loadIssuesOnly(); });
   $("sortSelect").addEventListener("change", (e) => { state.sort = e.target.value; loadIssuesOnly(); });
   $("issuesBody").addEventListener("click", (e) => {

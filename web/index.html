@@ -67,7 +67,7 @@
     <div class="card span-2">
       <div class="card-head">
         <h2>Erros ao longo do tempo</h2>
-        <span class="muted small">por serviço · top 5 + outros · clique numa barra ou na legenda para filtrar</span>
+        <span class="muted small">por serviço · top 5 + outros · clique numa barra para ver as issues daquele horário</span>
       </div>
       <div class="chart-box tall"><canvas id="timelineChart" aria-label="Erros ao longo do tempo"></canvas></div>
       <div class="empty hidden" id="timelineEmpty">Nenhum erro no período 🎉</div>
@@ -89,9 +89,10 @@
     </div>
   </section>
 
-  <section class="card">
+  <section class="card" id="issuesCard">
     <div class="card-head issues-head">
       <h2>Issues</h2>
+      <div class="active-filters" id="issuesFilters" aria-label="Filtros aplicados à lista"></div>
       <div class="segmented small" id="statusSeg">
         <button data-status="open" class="active">Abertas</button>
         <button data-status="resolved">Resolvidas</button>
