@@ -41,6 +41,7 @@
 
   <section class="filters" aria-label="Filtros">
     <div class="segmented" id="rangeSeg" role="tablist">
+      <button data-range="30m">30 min</button>
       <button data-range="1h">1h</button>
       <button data-range="6h">6h</button>
       <button data-range="24h" class="active">24h</button>
@@ -72,19 +73,40 @@
       <div class="chart-box tall"><canvas id="timelineChart" aria-label="Erros ao longo do tempo"></canvas></div>
       <div class="empty hidden" id="timelineEmpty">Nenhum erro no período 🎉</div>
     </div>
-    <div class="card">
+    <div class="card" id="alarmsCard">
       <div class="card-head"><h2>Alarmes CloudWatch</h2><span class="muted small" id="alarmsCount"></span></div>
       <ul class="alarms" id="alarmsList"></ul>
+      <!-- visão maximizada: todos os detalhes de cada alarme -->
+      <div class="alarms-detail hidden" id="alarmsDetail">
+        <div class="alarms-tools">
+          <div class="segmented small" id="alarmStateSeg" role="group" aria-label="Filtrar por estado">
+            <button data-state="all" class="active">Todos</button>
+            <button data-state="ALARM">Em alarme</button>
+            <button data-state="OK">OK</button>
+            <button data-state="INSUFFICIENT_DATA">Sem dados</button>
+          </div>
+          <input type="search" id="alarmSearch" placeholder="Buscar alarme, recurso, descrição…" aria-label="Buscar alarme">
+          <label class="check"><input type="checkbox" id="alarmShowAuto" checked> mostrar alarmes de auto scaling</label>
+          <span class="muted small" id="alarmsDetailInfo"></span>
+        </div>
+        <div class="table-wrap">
+          <table class="alarms-table">
+            <thead><tr><th>Estado</th><th>Alarme · do que se trata</th><th>Recurso monitorado</th><th>Condição para disparar</th>
+              <th>Último disparo</th><th>Avisa quem</th><th></th></tr></thead>
+            <tbody id="alarmsTableBody"></tbody>
+          </table>
+        </div>
+      </div>
     </div>
   </section>
 
   <section class="grid-two">
     <div class="card">
-      <div class="card-head"><h2>Serviços com mais erros</h2><span class="muted small">clique para filtrar · de novo para limpar</span></div>
+      <div class="card-head"><h2>Serviços com mais erros</h2><span class="muted small">clique para filtrar · botão direito para renomear</span></div>
       <div class="chart-box" id="servicesBox"><canvas id="servicesChart" aria-label="Serviços com mais erros"></canvas></div>
     </div>
     <div class="card">
-      <div class="card-head"><h2>Por categoria</h2><span class="muted small">clique para filtrar · de novo para limpar</span></div>
+      <div class="card-head"><h2>Por categoria</h2><span class="muted small">passe o mouse para ver o que é cada uma · clique para filtrar</span></div>
       <div class="chart-box short"><canvas id="categoriesChart" aria-label="Erros por categoria"></canvas></div>
     </div>
   </section>
@@ -153,6 +175,7 @@
   </div>
 </aside>
 <div class="backdrop" id="backdrop"></div>
+<div class="max-backdrop" id="maxBackdrop"></div>
 
 <!-- Prompt -->
 <div class="modal" id="promptModal" role="dialog" aria-modal="true" aria-labelledby="promptTitle">
@@ -389,6 +412,31 @@
       <div class="modal-foot">
         <button type="button" class="btn" data-close>Cancelar</button>
         <button type="submit" class="btn primary" id="exportGo">⬇ Baixar .txt</button>
+      </div>
+    </form>
+  </div>
+</div>
+
+<!-- Menu do botão direito no gráfico de serviços -->
+<div class="ctx-menu hidden" id="ctxMenu" role="menu" aria-label="Ações do serviço"></div>
+
+<!-- Renomear serviço (DE-PARA) -->
+<div class="modal" id="renameModal" role="dialog" aria-modal="true" aria-labelledby="renameTitle">
+  <div class="modal-box">
+    <div class="modal-head">
+      <h2 id="renameTitle">✏️ Renomear serviço</h2>
+      <button class="btn icon" data-close aria-label="Fechar">✕</button>
+    </div>
+    <form class="alarm-form" id="renameForm" autocomplete="off">
+      <p class="muted small">Nome original: <code id="renameOriginal"></code></p>
+      <label>Nome exibido no painel
+        <input name="alias" maxlength="80" placeholder="ex.: API de pagamentos"></label>
+      <p class="muted small">Muda só o que aparece na tela (gráficos, filtros, lista e relatórios). A coleta e os
+        filtros continuam usando o nome original. Deixe em branco para voltar ao nome original.</p>
+      <div class="settings-msg" id="renameMsg"></div>
+      <div class="modal-foot">
+        <button type="button" class="btn" data-close>Cancelar</button>
+        <button type="submit" class="btn primary">Salvar</button>
       </div>
     </form>
   </div>

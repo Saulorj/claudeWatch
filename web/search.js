@@ -116,7 +116,7 @@ function renderSearch() {
     `<button class="sg-item ${search.groupFilter ? "" : "active"}" data-group=""><div class="sg-top"><span class="sg-name">Todos</span><span class="sg-n">${nf.format(r.total)}</span></div></button>` +
     r.groups.map((g) => `
       <button class="sg-item ${search.groupFilter === g.log_group ? "active" : ""}" data-group="${esc(g.log_group)}" title="${esc(g.log_group)}">
-        <div class="sg-top"><span class="sg-name">${esc(g.service)}</span><span class="sg-n">${nf.format(g.n)}</span></div>
+        <div class="sg-top"><span class="sg-name">${esc(svcName(g.service))}</span><span class="sg-n">${nf.format(g.n)}</span></div>
         <div class="sg-kind">${esc(g.kind)}</div>
         <div class="sg-bar" style="width:${Math.round((g.n / max) * 100)}%"></div>
       </button>`).join("");
@@ -125,7 +125,7 @@ function renderSearch() {
   $("searchList").innerHTML = items.map((it) => {
     const idx = r.items.indexOf(it);
     return `<li class="sr-item" data-i="${idx}">
-      <div class="sr-head"><span>${fmtFull(it.ts)}</span><span class="sr-svc">${esc(it.service)}</span><span class="sr-stream">${esc(it.log_stream)}</span></div>
+      <div class="sr-head"><span>${fmtFull(it.ts)}</span><span class="sr-svc">${esc(svcName(it.service))}</span><span class="sr-stream">${esc(it.log_stream)}</span></div>
       <div class="sr-msg">${highlight(it.message, search.regex)}</div>
       <div class="sr-actions">
         <button class="btn" data-act="context">📜 Ver contexto</button>

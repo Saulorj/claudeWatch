@@ -1,5 +1,6 @@
 """Coleta periódica: Logs Insights (erros) + alarmes do CloudWatch -> SQLite."""
 import hashlib
+import json
 import logging
 import re
 import threading
@@ -444,19 +445,54 @@ class Collector:
                     conn.execute(
                         "INSERT INTO alarm_history(name, old_state, new_state, reason, ts) VALUES (?,?,?,?,?)",
                         (name, current[name], state, a.get("StateReason"), updated_ms or now))
+                details = alarm_details(a)
+                # sem Namespace: alarme composto (AlarmRule) ou de expressão de métricas (Metrics)
+                namespace = a.get("Namespace") or ("composite" if details["composite"] else "metric-math")
                 conn.execute(
-                    "INSERT INTO alarms(name, state, reason, namespace, metric, state_updated_at, seen_at) "
-                    "VALUES (?,?,?,?,?,?,?) ON CONFLICT(name) DO UPDATE SET state=excluded.state, "
+                    "INSERT INTO alarms(name, state, reason, namespace, metric, state_updated_at, seen_at, details) "
+                    "VALUES (?,?,?,?,?,?,?,?) ON CONFLICT(name) DO UPDATE SET state=excluded.state, "
                     "reason=excluded.reason, namespace=excluded.namespace, metric=excluded.metric, "
-                    "state_updated_at=excluded.state_updated_at, seen_at=excluded.seen_at",
-                    (name, state, a.get("StateReason"), a.get("Namespace", "composite"),
-                     a.get("MetricName", ""), updated_ms, now))
+                    "state_updated_at=excluded.state_updated_at, seen_at=excluded.seen_at, details=excluded.details",
+                    (name, state, a.get("StateReason"), namespace, a.get("MetricName", ""), updated_ms, now,
+                     json.dumps(details, ensure_ascii=False, default=str)))
         if seen:
             conn.execute(f"DELETE FROM alarms WHERE name NOT IN ({','.join('?' * len(seen))})", tuple(seen))
         conn.commit()
 
 
 # ---------------------------------------------------------------------- helpers
+def alarm_details(a: dict) -> dict:
+    """O que o painel mostra para explicar um alarme: vem da mesma chamada describe_alarms (sem custo extra)."""
+    metrics = []
+    for m in a.get("Metrics") or []:          # alarme de expressão de métricas
+        if m.get("Expression"):
+            metrics.append(f"{m.get('Label') or m.get('Id')}: {m['Expression']}")
+        elif m.get("MetricStat"):
+            stat, metric = m["MetricStat"], m["MetricStat"].get("Metric", {})
+            dims = ", ".join(f"{d['Name']}={d['Value']}" for d in metric.get("Dimensions", []))
+            metrics.append(f"{metric.get('Namespace', '')}/{metric.get('MetricName', '')} ({stat.get('Stat', '')})"
+                           + (f" [{dims}]" if dims else ""))
+    return {
+        "description": a.get("AlarmDescription") or "",
+        "dimensions": [{"name": d["Name"], "value": d["Value"]} for d in a.get("Dimensions") or []],
+        "statistic": a.get("Statistic") or a.get("ExtendedStatistic") or "",
+        "period": a.get("Period"),
+        "evaluation_periods": a.get("EvaluationPeriods"),
+        "datapoints_to_alarm": a.get("DatapointsToAlarm"),
+        "threshold": a.get("Threshold"),
+        "comparison": a.get("ComparisonOperator") or "",
+        "treat_missing": a.get("TreatMissingData") or "",
+        "unit": a.get("Unit") or "",
+        "metrics": metrics,
+        "composite": "AlarmRule" in a,
+        "rule": a.get("AlarmRule") or "",
+        "actions_enabled": a.get("ActionsEnabled", True),
+        # só o nome do destino (tópico SNS, ação do auto scaling...), não o ARN inteiro
+        "alarm_actions": [arn.split(":")[-1].split("/")[-1] for arn in a.get("AlarmActions") or []],
+        "ok_actions": [arn.split(":")[-1].split("/")[-1] for arn in a.get("OKActions") or []],
+    }
+
+
 def _escape_re2(text: str) -> str:
     """Escapa texto literal para regex RE2 dentro de /.../ do Logs Insights."""
     return re.sub(r"([\\.^$|?*+()\[\]{}/])", r"\\\1", text)

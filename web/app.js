@@ -5,6 +5,8 @@ const state = {
   range: "24h", service: "", category: "", status: "open", q: "", sort: "recent",
   issue: null, eventId: null, lastRunId: undefined, lastNewCheck: Date.now(),
   status_: null, notify: false,
+  aliases: {},          // DE-PARA de nomes de serviço (nome original -> nome exibido)
+  serviceRows: [],      // linhas do gráfico de serviços (para o menu do botão direito)
 };
 const charts = {};
 const serviceSlots = new Map();     // cor acompanha o serviço, não a posição no ranking
@@ -74,6 +76,9 @@ function serviceColor(name) {
   if (!serviceSlots.has(name)) serviceSlots.set(name, (serviceSlots.size % 8) + 1);
   return css(`--s${serviceSlots.get(name)}`);
 }
+// Nome do serviço na tela: o do DE-PARA, se houver. Filtros e API continuam usando o original.
+const svcName = (name) => (name && state.aliases[name]) || name;
+
 function statusBadge(kind, label, icon) {
   return `<span class="status ${kind}"><span class="ic" aria-hidden="true">${icon}</span>${esc(label)}</span>`;
 }
@@ -203,7 +208,7 @@ function renderTimeline(data) {
     data: {
       labels: bucketLabels(data.labels),
       datasets: data.series.map((s) => ({
-        label: `${s.name} (${nf.format(s.total)})`, data: s.data,
+        label: `${svcName(s.name)} (${nf.format(s.total)})`, data: s.data,
         backgroundColor: shade(serviceColor(s.name)), borderColor: surface,
         borderWidth: { top: 2, bottom: 0, left: 0, right: 0 }, borderSkipped: false,
         barPercentage: 0.92, categoryPercentage: 0.92,
@@ -219,8 +224,15 @@ function hbar(key, canvasId, rows, labelOf, onPick, selected) {
   opts.interaction = { mode: "nearest", axis: "y", intersect: false };
   opts.plugins.legend = { display: false };
   opts.plugins.tooltip.callbacks = {
+    // texto de apoio da linha (nome original do serviço / o que é a categoria), em fonte normal
+    beforeBody: (items) => (items.length ? rows[items[0].dataIndex]?.hint || "" : ""),
     label: (i) => ` ${nf.format(i.parsed.x)} ${i.dataset.unit || (rows[i.dataIndex]?.name === "warning" ? "warnings" : "erros")}`,
-    footer: (items) => (!items.length ? "" : rows[items[0].dataIndex]?.name === selected ? "clique para limpar o filtro" : "clique para filtrar"),
+    footer: (items) => {
+      if (!items.length) return "";
+      const r = rows[items[0].dataIndex];
+      return [r?.name === selected ? "clique para limpar o filtro" : "clique para filtrar",
+        r?.renamable ? "botão direito: renomear" : ""].filter(Boolean);
+    },
   };
   // Com filtro ativo, a barra selecionada fica forte e as outras esmaecidas (continuam clicáveis)
   const paint = (color, r) => (!selected || r.name === selected ? color : withAlpha(color, "55"));
@@ -255,7 +267,10 @@ function hbar(key, canvasId, rows, labelOf, onPick, selected) {
 function renderBreakdown(data) {
   state.knownServices = [...new Set([...(state.knownServices || []), ...data.services.map((s) => s.name)])];
   $("servicesBox").style.height = `${Math.max(140, data.services.length * 26 + 64)}px`;
-  hbar("services", "servicesChart", data.services, (r) => r.name, (r, warn) => {
+  state.serviceRows = data.services.map((r) => ({
+    ...r, renamable: true, hint: state.aliases[r.name] ? `nome original: ${r.name}` : "",
+  }));
+  hbar("services", "servicesChart", state.serviceRows, (r) => svcName(r.name), (r, warn) => {
     // clique no pedaço amarelo: só os warnings daquele serviço
     if (!warn) return setFilter("service", r.name);
     const same = state.service === r.name && state.category === "warning";
@@ -263,17 +278,37 @@ function renderBreakdown(data) {
     state.category = same ? "" : "warning";
     loadAll();
   }, state.service);
-  hbar("categories", "categoriesChart", data.categories, (r) => `${CATEGORY_ICONS[r.name] || ""} ${r.label}`.trim(), (r) => setFilter("category", r.name), state.category);
+  const categoryRows = data.categories.map((r) => ({
+    ...r, hint: CATEGORY_DESC[r.name] ? [...CATEGORY_DESC[r.name], CATEGORY_ORDER_NOTE, ""] : "",
+  }));
+  hbar("categories", "categoriesChart", categoryRows, (r) => `${CATEGORY_ICONS[r.name] || ""} ${r.label}`.trim(), (r) => setFilter("category", r.name), state.category);
 
-  const sel = $("serviceFilter");
-  const current = state.service;
-  const names = new Set(data.services.map((s) => s.name));
-  if (current) names.add(current);
-  sel.innerHTML = `<option value="">Todos os serviços</option>` +
-    [...names].sort().map((n) => `<option ${n === current ? "selected" : ""}>${esc(n)}</option>`).join("");
-  const csel = $("categoryFilter");
-  csel.innerHTML = `<option value="">Todas as categorias</option>` +
-    Object.entries(CATEGORY_LABELS).map(([k, v]) => `<option value="${k}" ${k === state.category ? "selected" : ""}>${CATEGORY_ICONS[k]} ${v}</option>`).join("");
+  state.breakdownServices = data.services.map((s) => s.name);
+  syncControls();
+}
+
+// Recria as opções do select só quando mudaram, e nunca com ele aberto (fecharia na mão do usuário).
+function fillSelect(sel, html, value) {
+  if (document.activeElement === sel) { sel.dataset.stale = "1"; return; }
+  if (sel.dataset.html !== html) { sel.innerHTML = html; sel.dataset.html = html; }
+  sel.value = value;
+  delete sel.dataset.stale;
+}
+// Deixa todos os controles da tela iguais ao estado (período, abas, selects, busca, ordenação, chips).
+function syncControls() {
+  document.querySelectorAll("#rangeSeg button").forEach((x) => x.classList.toggle("active", x.dataset.range === state.range));
+  document.querySelectorAll("#statusSeg button").forEach((x) => x.classList.toggle("active", x.dataset.status === state.status));
+  $("sortSelect").value = state.sort;
+  const search = $("search");
+  if (document.activeElement !== search && search.value !== state.q) search.value = state.q;
+  const names = new Set(state.breakdownServices || []);
+  if (state.service) names.add(state.service);
+  const sorted = [...names].sort((a, b) => svcName(a).localeCompare(svcName(b), "pt-BR"));
+  fillSelect($("serviceFilter"), `<option value="">Todos os serviços</option>` +
+    sorted.map((n) => `<option value="${esc(n)}">${esc(svcName(n))}</option>`).join(""), state.service);
+  fillSelect($("categoryFilter"), `<option value="">Todas as categorias</option>` +
+    Object.entries(CATEGORY_LABELS).map(([k, v]) => `<option value="${k}" title="${esc(CATEGORY_DESC[k].join(" "))}">${CATEGORY_ICONS[k]} ${v}</option>`).join(""), state.category);
+  renderActiveFilters();
 }
 
 // ------------------------------------------------------------------ blocos
@@ -298,32 +333,187 @@ function renderSummary(s) {
   document.title = s.alarms_in_alarm ? `🔴 (${s.alarms_in_alarm}) ${app}` : `(${s.open_issues}) ${app}`;
 }
 
+// ---- alarmes: textos de apoio (o que vigia, quando dispara, para quem avisa)
+const CMP_WORDS = {
+  GreaterThanThreshold: ">", GreaterThanOrEqualToThreshold: "≥", LessThanThreshold: "<", LessThanOrEqualToThreshold: "≤",
+  LessThanLowerOrGreaterThanUpperThreshold: "fora da faixa esperada (anomalia)",
+  GreaterThanUpperThreshold: "acima da faixa esperada (anomalia)", LessThanLowerThreshold: "abaixo da faixa esperada (anomalia)",
+};
+const MISSING_WORDS = {
+  missing: "sem dados → fica “Sem dados”", notBreaching: "sem dados conta como OK",
+  breaching: "sem dados conta como ALARM", ignore: "sem dados mantém o estado atual",
+};
+function fmtPeriod(s) {
+  if (!s) return "";
+  if (s % 86400 === 0) return `${s / 86400} dia${s > 86400 ? "s" : ""}`;
+  if (s % 3600 === 0) return `${s / 3600} h`;
+  if (s % 60 === 0) return `${s / 60} min`;
+  return `${s} s`;
+}
+const alarmTopicSafe = (a) => (typeof alarmTopic === "function" ? alarmTopic(a) : "");   // explain.js
+const alarmResourceShort = (a) => (a.details?.dimensions || []).map((d) => d.value).join(" · ");
+function alarmCondition(a) {
+  const d = a.details || {};
+  if (d.composite) return d.rule ? `Regra: ${d.rule}` : "";
+  if (!d.comparison) return "";
+  const op = CMP_WORDS[d.comparison] || d.comparison;
+  const thr = d.threshold != null && op.length === 1 ? ` ${nf.format(d.threshold)}${d.unit ? ` ${d.unit}` : ""}` : "";
+  const evals = d.evaluation_periods
+    ? ` · ${d.datapoints_to_alarm || d.evaluation_periods} de ${d.evaluation_periods} período(s) de ${fmtPeriod(d.period)}` : "";
+  return `${d.statistic ? `${d.statistic} de ` : ""}${a.metric || "valor"} ${op}${thr}${evals}`;
+}
+const alarmBadge = (a) => (a.autoscaling ? statusBadge("neutral", "Auto scaling", "↕")
+  : (ALARM_BADGE[a.state] || (() => statusBadge("neutral", a.state, "?")))());
+
 function renderAlarms(data) {
   const items = data.items;
   state.alarmItems = items;
+  state.alarmsData = data;
   const bad = items.filter((a) => a.state === "ALARM" && !a.autoscaling).length;
   const auto = items.filter((a) => a.autoscaling).length;
   $("alarmsCount").textContent = items.length ? `${bad} em alarme · ${items.length} no total${auto ? ` (${auto} de auto scaling)` : ""}` : "";
   $("kAlarmsSub").textContent = items.length ? `de ${items.length - auto} alarmes` : "nenhum alarme";
   // alarmes de auto scaling (Target Tracking) ficam em ALARM o tempo todo: selo neutro, não vermelho
-  $("alarmsList").innerHTML = items.length ? items.map((a) => `
+  // cada linha diz do que se trata (descrição de quem criou, ou a leitura do monitor) e o recurso vigiado
+  $("alarmsList").innerHTML = items.length ? items.map((a) => {
+    const about = a.details?.description || alarmTopicSafe(a);
+    const res = alarmResourceShort(a) || [a.namespace, a.metric].filter(Boolean).join(" · ");
+    return `
     <li class="alarm-item" data-name="${esc(a.name)}" tabindex="0" title="Clique para entender este alarme">
-      ${a.autoscaling ? statusBadge("neutral", "Auto scaling", "↕") : (ALARM_BADGE[a.state] || (() => statusBadge("neutral", a.state, "?")))()}
+      ${alarmBadge(a)}
       <div><div class="alarm-name">${esc(a.name)}</div>
-      <div class="alarm-meta">${esc(a.namespace)} · ${esc(a.metric)} · desde ${fmtTime(a.state_updated_at)}</div></div>
-    </li>`).join("") : `<li class="muted">Nenhum alarme configurado.</li>`;
+      ${about ? `<div class="alarm-about">${esc(about)}</div>` : ""}
+      <div class="alarm-meta">${esc(res)} · desde ${fmtTime(a.state_updated_at)}</div></div>
+    </li>`;
+  }).join("") : `<li class="muted">Nenhum alarme configurado.</li>`;
+  if (state.maxCard === "alarmsCard") renderAlarmsDetail();
+}
+
+// Visão maximizada: tabela com tudo o que se sabe de cada alarme
+state.alarmView = { state: "all", q: "", auto: true };
+function renderAlarmsDetail() {
+  const data = state.alarmsData;
+  if (!data) return;
+  const v = state.alarmView;
+  const q = v.q.toLowerCase();
+  const rows = data.items.filter((a) => (v.state === "all" || a.state === v.state) && (v.auto || !a.autoscaling)
+    && (!q || [a.name, a.namespace, a.metric, a.details?.description, alarmTopicSafe(a), alarmResourceShort(a)]
+      .some((x) => (x || "").toLowerCase().includes(q))));
+  document.querySelectorAll("#alarmStateSeg button").forEach((b) => b.classList.toggle("active", b.dataset.state === v.state));
+  const since = data.history_since ? ` · disparos contados desde ${fmtTime(data.history_since)} (início do monitor)` : "";
+  $("alarmsDetailInfo").textContent = `${rows.length} de ${data.items.length} alarmes${since}`;
+  $("alarmsTableBody").innerHTML = rows.length ? rows.map((a) => {
+    const d = a.details || {};
+    const desc = d.description;
+    const dims = (d.dimensions || []).map((x) => `<div><span class="muted">${esc(x.name)}:</span> ${esc(x.value)}</div>`).join("")
+      || (d.metrics || []).map((m) => `<div class="mono">${esc(m)}</div>`).join("")
+      || `<span class="muted">—</span>`;
+    const cond = alarmCondition(a);
+    const missing = MISSING_WORDS[d.treat_missing];
+    const actions = d.actions_enabled === false ? `<span class="muted">ações desligadas</span>`
+      : (d.alarm_actions || []).length ? d.alarm_actions.map((x) => `<span class="pill">${esc(x)}</span>`).join(" ")
+        : `<span class="muted">ninguém (sem ações)</span>`;
+    return `
+    <tr data-name="${esc(a.name)}" tabindex="0" title="Clique para entender este alarme">
+      <td>${alarmBadge(a)}<div class="muted small" title="${fmtFull(a.state_updated_at)}">${relTime(a.state_updated_at)}</div></td>
+      <td><div class="alarm-name">${esc(a.name)}</div>
+        ${desc ? `<div class="alarm-about">${esc(desc)}</div>` : ""}
+        <div class="muted small">📘 ${esc(alarmTopicSafe(a))}</div></td>
+      <td class="small">${dims}<div class="muted">${esc([a.namespace, a.metric].filter(Boolean).join(" · "))}</div></td>
+      <td class="small">${cond ? esc(cond) : `<span class="muted">—</span>`}${missing ? `<div class="muted">${esc(missing)}</div>` : ""}</td>
+      <td class="small when">${a.last_alarm_at ? `<span title="${fmtFull(a.last_alarm_at)}">${relTime(a.last_alarm_at)}</span>` : `<span class="muted">nenhum visto</span>`}
+        ${a.alarms_7d ? `<div class="muted">${a.alarms_7d}× em 7 dias</div>` : ""}</td>
+      <td class="small">${actions}</td>
+      <td><a class="btn icon" href="${esc(alarmConsoleUrlSafe(a.name))}" target="_blank" rel="noopener" title="Abrir no console AWS">↗</a></td>
+    </tr>`;
+  }).join("") : `<tr><td colspan="7" class="muted">Nenhum alarme com esses filtros.</td></tr>`;
+}
+function alarmConsoleUrlSafe(name) {
+  const region = state.status_?.region || "us-east-1";
+  return `https://${region}.console.aws.amazon.com/cloudwatch/home?region=${region}#alarmsV2:alarm/${encodeURIComponent(name)}`;
+}
+function bindAlarmsDetail() {
+  $("alarmStateSeg").addEventListener("click", (e) => {
+    const b = e.target.closest("button"); if (!b) return;
+    state.alarmView.state = b.dataset.state;
+    renderAlarmsDetail();
+  });
+  $("alarmSearch").addEventListener("input", (e) => { state.alarmView.q = e.target.value.trim(); renderAlarmsDetail(); });
+  $("alarmShowAuto").addEventListener("change", (e) => { state.alarmView.auto = e.target.checked; renderAlarmsDetail(); });
+  const open = (e) => {
+    if (e.target.closest("a")) return;          // o link do console abre direto
+    const tr = e.target.closest("tr[data-name]");
+    const a = tr && (state.alarmItems || []).find((x) => x.name === tr.dataset.name);
+    if (a && typeof explainCloudWatchAlarm === "function") explainCloudWatchAlarm(a);
+  };
+  $("alarmsTableBody").addEventListener("click", open);
+  $("alarmsTableBody").addEventListener("keydown", (e) => { if (e.key === "Enter") open(e); });
+}
+
+// ------------------------------------------------------------------ maximizar cards
+// Botão ⛶ no canto de cada card: o card ocupa 90% da tela, centralizado. ✕, Esc ou clique fora voltam.
+// Um espaço reservado segura o lugar do card no layout, para a página não pular.
+function setupMaximize() {
+  document.querySelectorAll("main .card").forEach((card, i) => {
+    const head = card.querySelector(".card-head");
+    if (!head) return;
+    card.id ||= `card${i}`;
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = "btn icon card-max";
+    btn.addEventListener("click", () => toggleMaximize(card.id));
+    head.appendChild(btn);
+    paintMaxButton(btn, false);
+  });
+  $("maxBackdrop").addEventListener("click", () => toggleMaximize(null));
+}
+function paintMaxButton(btn, on) {
+  btn.textContent = on ? "✕" : "⛶";
+  btn.title = on ? "Fechar (voltar ao tamanho normal)" : "Maximizar";
+  btn.setAttribute("aria-label", btn.title);
+}
+function toggleMaximize(id) {
+  const current = state.maxCard && $(state.maxCard);
+  if (current) {
+    current.classList.remove("maximized");
+    $("maxPlaceholder")?.remove();
+    paintMaxButton(current.querySelector(".card-max"), false);
+  }
+  const same = current && current.id === id;
+  state.maxCard = null;
+  if (!id || same) {
+    $("maxBackdrop").classList.remove("show");
+    document.body.classList.remove("has-max");
+    $("alarmsDetail").classList.add("hidden");
+    $("alarmsList").classList.remove("hidden");
+    return;
+  }
+  const card = $(id);
+  const ph = document.createElement("div");
+  ph.id = "maxPlaceholder";
+  ph.style.height = `${card.offsetHeight}px`;
+  card.before(ph);
+  card.classList.add("maximized");
+  state.maxCard = id;
+  paintMaxButton(card.querySelector(".card-max"), true);
+  $("maxBackdrop").classList.add("show");
+  document.body.classList.add("has-max");
+  const alarms = id === "alarmsCard";
+  $("alarmsDetail").classList.toggle("hidden", !alarms);
+  $("alarmsList").classList.toggle("hidden", alarms);
+  if (alarms) renderAlarmsDetail();
 }
 
 function renderIssues(data) {
   const items = data.items;
   $("issuesEmpty").classList.toggle("hidden", items.length > 0);
   const max = Math.max(1, ...items.map((i) => i.range_count));
-  const rangeStart = Date.now() - { "1h": 3.6e6, "6h": 2.16e7, "24h": 8.64e7, "7d": 6.048e8, "30d": 2.592e9 }[state.range];
+  const rangeStart = Date.now() - { "30m": 1.8e6, "1h": 3.6e6, "6h": 2.16e7, "24h": 8.64e7, "7d": 6.048e8, "30d": 2.592e9 }[state.range];
   $("issuesBody").innerHTML = items.map((it) => `
     <tr data-fp="${it.fingerprint}">
       <td><div class="issue-title">${esc(it.title)}</div>
         <div class="issue-sub">${issueBadge(it)}${it.first_seen >= rangeStart ? '<span class="pill">nova</span>' : ""}<span>${esc(it.log_group)}</span></div></td>
-      <td class="svc">${esc(it.service)}</td>
+      <td class="svc"${state.aliases[it.service] ? ` title="nome original: ${esc(it.service)}"` : ""}>${esc(svcName(it.service))}</td>
       <td>${categoryPill(it.category, it.category_label)}</td>
       <td class="num"><div class="bar-cell"><span class="bar-mini" style="width:${Math.round((it.range_count / max) * 60)}px"></span>${nf.format(it.range_count)}</div></td>
       <td class="num">${nf.format(it.count)}</td>
@@ -333,24 +523,41 @@ function renderIssues(data) {
 }
 
 // ------------------------------------------------------------------ carga
-// Cada clique dispara uma carga nova e cancela a anterior; só a resposta mais recente é desenhada.
+// Toda atualização é uma carga geral: resumo, gráficos, lista, alarmes e nomes de serviço juntos,
+// com os controles da tela sincronizados com o estado. Cada carga nova cancela a anterior e só a
+// resposta mais recente é desenhada — nada de lista de um filtro com gráfico de outro.
 let loadSeq = 0;
 let loadAbort = null;
+const VIEW_KEYS = ["service", "category", "status", "q", "sort", "win", "win_service"];
+// Filtros da aba sobrevivem ao recarregamento automático da página (código novo)
+function saveView() {
+  try { sessionStorage.setItem("view", JSON.stringify(Object.fromEntries(VIEW_KEYS.map((k) => [k, state[k]])))); } catch { /* sem storage */ }
+}
+function restoreView() {
+  try {
+    const v = JSON.parse(sessionStorage.getItem("view") || "{}");
+    for (const k of VIEW_KEYS) if (v[k] !== undefined && v[k] !== null) state[k] = v[k];
+  } catch { /* ignora */ }
+}
 async function loadAll() {
+  clearTimeout(searchTimer);
   const seq = ++loadSeq;
   loadAbort?.abort();
   loadAbort = new AbortController();
   const signal = loadAbort.signal;
-  renderActiveFilters();
+  saveView();
+  syncControls();
   document.body.classList.add("is-loading");
   try {
-    const [summary, timeline, breakdown, issues, alarms] = await Promise.all([
+    const [summary, timeline, breakdown, issues, alarms, aliases] = await Promise.all([
       api(`/api/summary?${qs()}`, { signal }), api(`/api/timeline?${qs()}`, { signal }),
       api(`/api/breakdown?${qs()}`, { signal }),
       api(`/api/issues?${issuesQs()}`, { signal }),
       api("/api/alarms", { signal }),
+      api("/api/service-aliases", { signal }),
     ]);
     if (seq !== loadSeq) return;
+    state.aliases = aliases.items || {};
     renderSummary(summary);
     renderTimeline(timeline);
     renderBreakdown(breakdown);
@@ -372,14 +579,10 @@ async function loadAll() {
   }
 }
 let searchTimer;
-let issuesSeq = 0;
+// Busca na lista: espera parar de digitar e faz a carga geral (mesma fila do resto)
 function loadIssuesOnly() {
   clearTimeout(searchTimer);
-  searchTimer = setTimeout(async () => {
-    const seq = ++issuesSeq;
-    const data = await api(`/api/issues?${issuesQs()}`);
-    if (seq === issuesSeq) renderIssues(data);
-  }, 200);
+  searchTimer = setTimeout(loadAll, 250);
 }
 // Lista de issues: filtros da tela + horário escolhido no gráfico de tempo (se houver)
 const issuesQs = () => qs({ status: state.status, q: state.q, sort: state.sort, from: state.win?.start, to: state.win?.end });
@@ -391,15 +594,26 @@ function setFilter(key, value) {
 const CATEGORY_LABELS = { timeout: "Timeout", http_5xx: "HTTP 5xx", fatal: "Fatal / Crash", exception: "Exceção", error: "Erro", warning: "Warning" };
 // emoji por tipo de erro (tabela, detalhe e filtros)
 const CATEGORY_ICONS = { timeout: "⏱️", http_5xx: "🌐", fatal: "💥", exception: "🐞", error: "❌", warning: "⚠️" };
+// O que cada categoria significa (mesmas regras de fingerprint.classify). Linhas curtas: viram o tooltip
+// do gráfico "Por categoria", que não quebra linha sozinho.
+const CATEGORY_DESC = {
+  timeout: ["Algo demorou demais e foi interrompido.", "Ex.: Lambda “Task timed out”, ETIMEDOUT,", "ReadTimeout em chamada HTTP ou banco."],
+  http_5xx: ["Requisição respondida com erro do servidor", "(status 500 a 599).", "Ex.: statusCode 500, 502 Bad Gateway, 503."],
+  fatal: ["O processo caiu ou ficou inutilizável.", "Ex.: fatal, critical, panic, out of memory,", "Runtime.ExitError, segmentation fault, killed."],
+  exception: ["Erro de código, com tipo e/ou stack trace.", "Ex.: Traceback do Python, TypeError: …,", "NullPointerException, ClientError: …"],
+  error: ["Linha marcada como erro que não se encaixa", "em nenhuma das categorias acima", "(ex.: “ERROR falha ao salvar pedido”)."],
+  warning: ["Aviso, não erro: nível WARN ou aviso do runtime", "(ex.: DeprecationWarning, MaxListenersExceeded).", "Aparece na lista, mas não conta como erro."],
+};
+const CATEGORY_ORDER_NOTE = "Prioridade: Warning › Timeout › 5xx › Fatal › Exceção › Erro";
 const categoryPill = (key, label) =>
-  `<span class="pill cat-${esc(key)}" title="${key === "warning" ? "Aviso: aparece aqui, mas não conta nas estatísticas de erro" : esc(label)}">${CATEGORY_ICONS[key] || "•"} ${esc(label)}</span>`;
+  `<span class="pill cat-${esc(key)}" title="${esc((CATEGORY_DESC[key] || [label]).join(" "))}">${CATEGORY_ICONS[key] || "•"} ${esc(label)}</span>`;
 function renderActiveFilters() {
   const chips = [];
   if (state.win) {
     const long = state.range === "7d" || state.range === "30d";
     chips.push(`<button class="chip filter" data-clear="win" title="Remover filtro de horário">Horário: ${fmtTime(state.win.start, long)} – ${fmtTime(state.win.end, long)}<span class="x">✕</span></button>`);
   }
-  if (state.service) chips.push(`<button class="chip filter" data-clear="service" title="Remover filtro">Serviço: ${esc(state.service)}<span class="x">✕</span></button>`);
+  if (state.service) chips.push(`<button class="chip filter" data-clear="service" title="Remover filtro">Serviço: ${esc(svcName(state.service))}<span class="x">✕</span></button>`);
   if (state.category) chips.push(`<button class="chip filter" data-clear="category" title="Remover filtro">Categoria: ${esc(CATEGORY_LABELS[state.category] || state.category)}<span class="x">✕</span></button>`);
   if (chips.length > 1) chips.push(`<button class="chip" data-clear="all">limpar tudo</button>`);
   $("activeFilters").innerHTML = chips.join("");
@@ -562,9 +776,9 @@ async function checkNew() {
     const { items } = await api(`/api/issues/new?since=${since}`);
     for (const it of items.slice(0, 5)) {
       const kind = it.regressed_at > since ? "Regressão" : "Nova issue";
-      toast(`<strong>${kind}</strong> · ${esc(it.service)}<br><span class="muted">${esc(it.title)}</span>`, "critical", () => loadIssue(it.fingerprint));
+      toast(`<strong>${kind}</strong> · ${esc(svcName(it.service))}<br><span class="muted">${esc(it.title)}</span>`, "critical", () => loadIssue(it.fingerprint));
       if (state.notify && "Notification" in window && Notification.permission === "granted") {
-        const n = new Notification(`${kind}: ${it.service}`, { body: it.title, tag: it.fingerprint });
+        const n = new Notification(`${kind}: ${svcName(it.service)}`, { body: it.title, tag: it.fingerprint });
         n.onclick = () => { window.focus(); loadIssue(it.fingerprint); };
       }
     }
@@ -581,7 +795,7 @@ async function loadIssue(fp, openDrawer = true) {
     state.issue = fp;
     $("btnDownload").href = `/api/issue/${fp}/log.txt`;
     $("dTitle").textContent = it.title;
-    $("dMeta").innerHTML = `${issueBadge(it)}${categoryPill(it.category, it.category_label)}<span class="pill">${esc(it.kind)}</span><span class="pill">${esc(it.service)}</span>`;
+    $("dMeta").innerHTML = `${issueBadge(it)}${categoryPill(it.category, it.category_label)}<span class="pill">${esc(it.kind)}</span><span class="pill"${state.aliases[it.service] ? ` title="nome original: ${esc(it.service)}"` : ""}>${esc(svcName(it.service))}</span>`;
     $("dFacts").innerHTML = [
       ["Ocorrências (total)", nf.format(it.count)],
       ["Primeira vez", fmtFull(it.first_seen)],
@@ -757,6 +971,86 @@ async function setNotify(on) {
   store.set("notify", on);
 }
 
+// ------------------------------------------------------------------ DE-PARA de serviços
+// Botão direito numa barra (ou nome) do gráfico de serviços: renomear / restaurar nome original.
+function serviceAt(e) {
+  const chart = charts.services;
+  if (!chart) return null;
+  const y = e.clientY - chart.canvas.getBoundingClientRect().top;
+  if (y < chart.chartArea.top || y > chart.chartArea.bottom) return null;
+  return state.serviceRows[Math.round(chart.scales.y.getValueForPixel(y))] || null;
+}
+function openServiceMenu(name, x, y) {
+  const menu = $("ctxMenu");
+  const alias = state.aliases[name];
+  menu.dataset.service = name;
+  menu.innerHTML = `
+    <div class="ctx-head"><strong>${esc(svcName(name))}</strong>${alias ? `<span class="muted small">original: ${esc(name)}</span>` : ""}</div>
+    <button type="button" role="menuitem" data-act="rename">✏️ Renomear…</button>
+    <button type="button" role="menuitem" data-act="restore" ${alias ? "" : "disabled"}>↩️ Restaurar nome original</button>
+    <button type="button" role="menuitem" data-act="filter">${state.service === name ? "✕ Remover filtro" : "🔍 Filtrar este serviço"}</button>`;
+  menu.classList.remove("hidden");
+  const r = menu.getBoundingClientRect();
+  menu.style.left = `${Math.max(8, Math.min(x, innerWidth - r.width - 8))}px`;
+  menu.style.top = `${Math.max(8, Math.min(y, innerHeight - r.height - 8))}px`;
+  menu.querySelector("button:not([disabled])").focus();
+}
+function closeServiceMenu() { $("ctxMenu").classList.add("hidden"); }
+function openRename(name) {
+  $("renameOriginal").textContent = name;
+  const input = $("renameForm").elements.alias;
+  input.value = svcName(name);
+  $("renameForm").dataset.service = name;
+  $("renameMsg").textContent = "";
+  $("renameModal").classList.add("show");
+  input.focus();
+  input.select();
+}
+async function saveAlias(service, alias) {
+  const { items } = await api("/api/service-aliases", { method: "POST", body: { service, alias } });
+  state.aliases = items || {};
+  await loadAll();
+}
+function bindServiceMenu() {
+  $("servicesChart").addEventListener("contextmenu", (e) => {
+    const row = serviceAt(e);
+    if (!row) return;            // fora das barras: menu normal do navegador
+    e.preventDefault();
+    openServiceMenu(row.name, e.clientX, e.clientY);
+  });
+  $("ctxMenu").addEventListener("click", async (e) => {
+    const act = e.target.closest("button[data-act]")?.dataset.act;
+    if (!act) return;
+    const name = $("ctxMenu").dataset.service;
+    closeServiceMenu();
+    if (act === "rename") openRename(name);
+    if (act === "filter") setFilter("service", name);
+    if (act === "restore") {
+      try {
+        await saveAlias(name, "");
+        toast(`Nome original restaurado: ${esc(name)}`, "good");
+      } catch (err) { toast(`Erro: ${esc(err.message)}`, "critical"); }
+    }
+  });
+  for (const ev of ["mousedown", "wheel"]) {
+    document.addEventListener(ev, (e) => { if (!e.target.closest("#ctxMenu")) closeServiceMenu(); }, true);
+  }
+  window.addEventListener("resize", closeServiceMenu);
+  window.addEventListener("blur", closeServiceMenu);
+  $("renameForm").addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const service = $("renameForm").dataset.service;
+    const alias = $("renameForm").elements.alias.value.trim();
+    try {
+      await saveAlias(service, alias);
+      $("renameModal").classList.remove("show");
+      toast(alias && alias !== service ? `“${esc(service)}” agora aparece como “${esc(alias)}”.` : "Nome original restaurado.", "good");
+    } catch (err) {
+      $("renameMsg").textContent = err.message;
+    }
+  });
+}
+
 // ------------------------------------------------------------------ tema
 function applyTheme(theme) {
   if (theme) document.documentElement.dataset.theme = theme;
@@ -779,17 +1073,17 @@ function bind() {
     state.range = b.dataset.range;
     state.win = null;   // o horário escolhido era de outra escala de tempo
     store.set("range", state.range);
-    document.querySelectorAll("#rangeSeg button").forEach((x) => x.classList.toggle("active", x === b));
     loadAll();
   });
   $("statusSeg").addEventListener("click", (e) => {
     const b = e.target.closest("button"); if (!b) return;
     state.status = b.dataset.status;
-    document.querySelectorAll("#statusSeg button").forEach((x) => x.classList.toggle("active", x === b));
-    loadIssuesOnly();
+    loadAll();
   });
   $("serviceFilter").addEventListener("change", (e) => { state.service = e.target.value; loadAll(); });
   $("categoryFilter").addEventListener("change", (e) => { state.category = e.target.value; loadAll(); });
+  // select que mudou enquanto estava aberto: atualiza ao sair dele
+  for (const id of ["serviceFilter", "categoryFilter"]) $(id).addEventListener("blur", () => { if ($(id).dataset.stale) syncControls(); });
   for (const id of ["activeFilters", "issuesFilters"]) {
     $(id).addEventListener("click", (e) => {
       const key = e.target.closest("[data-clear]")?.dataset.clear;
@@ -797,7 +1091,10 @@ function bind() {
     });
   }
   $("search").addEventListener("input", (e) => { state.q = e.target.value.trim(); loadIssuesOnly(); });
-  $("sortSelect").addEventListener("change", (e) => { state.sort = e.target.value; loadIssuesOnly(); });
+  $("sortSelect").addEventListener("change", (e) => { state.sort = e.target.value; loadAll(); });
+  bindServiceMenu();
+  bindAlarmsDetail();
+  setupMaximize();
   $("issuesBody").addEventListener("click", (e) => {
     const tr = e.target.closest("tr[data-fp]"); if (tr) loadIssue(tr.dataset.fp);
   });
@@ -845,8 +1142,12 @@ function bind() {
   }));
   document.addEventListener("keydown", (e) => {
     if (e.key !== "Escape") return;
+    if (!$("ctxMenu").classList.contains("hidden")) return closeServiceMenu();
     const open = document.querySelector(".modal.show");
-    if (open) open.classList.remove("show"); else closeDrawer();
+    // fecha o que estiver por cima: modal → painel da issue → card maximizado
+    if (open) open.classList.remove("show");
+    else if ($("drawer").classList.contains("open")) closeDrawer();
+    else if (state.maxCard) toggleMaximize(null);
   });
   matchMedia("(prefers-color-scheme: dark)").addEventListener("change", () => loadAll());
 }
@@ -855,8 +1156,8 @@ function bind() {
 (async function init() {
   applyTheme(store.get("theme", null));
   state.range = store.get("range", "24h");
+  restoreView();
   state.notify = store.get("notify", false) && "Notification" in window && Notification.permission === "granted";
-  document.querySelectorAll("#rangeSeg button").forEach((x) => x.classList.toggle("active", x.dataset.range === state.range));
   Chart.defaults.font.family = 'system-ui, -apple-system, "Segoe UI", sans-serif';
   bind();
   await pollStatus();

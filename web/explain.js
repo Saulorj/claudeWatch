@@ -12,6 +12,18 @@ const LEVELS = {
 // Cada entrada: test(alarme) -> bool; level; title; what; todo[] (passos)
 const ALARM_KB = [
   {
+    test: (a) => a.namespace === "composite",
+    level: () => "warning", title: "Alarme composto (combina outros alarmes)",
+    what: "Este alarme não vigia uma métrica: ele junta outros alarmes numa regra (ex.: “A E B em ALARM”). Dispara quando a combinação é verdadeira.",
+    todo: ["Veja a regra do alarme (abaixo) para saber quais alarmes ele combina.", "Abra os alarmes da regra que estão em ALARM para achar a causa."],
+  },
+  {
+    test: (a) => a.namespace === "metric-math",
+    level: () => "warning", title: "Alarme sobre uma conta entre métricas",
+    what: "Este alarme vigia o resultado de uma expressão (ex.: erros ÷ requisições = taxa de erro), não uma métrica só.",
+    todo: ["Veja a expressão e as métricas usadas (abaixo).", "Abra o alarme no console para ver o gráfico de cada métrica."],
+  },
+  {
     test: (a) => a.name.startsWith("TargetTracking-") && /AlarmLow/i.test(a.name),
     level: () => "ok", title: "Auto scaling: uso baixo (reduzir capacidade)",
     what: "Este alarme foi criado automaticamente pelo auto scaling (Target Tracking). Ele entra em ALARM quando o uso fica abaixo da meta — é o sinal que o auto scaling usa para desligar máquinas/tarefas sobrando e economizar. Ficar em ALARM boa parte do tempo é normal.",
@@ -131,6 +143,11 @@ const RULE_EXPLAIN = {
   stalled: { level: "critical", title: "O monitor não está conseguindo coletar", what: "Faz tempo que a coleta dos logs não funciona. Enquanto isso, erros novos não aparecem no painel.", todo: ["Veja a mensagem de erro em ⚙ Configurações → Últimas coletas.", "Confira a internet e as credenciais da AWS (rode “python configurar.py”).", "Se a sessão SSO expirou: aws sso login."] },
 };
 
+// "Do que se trata" em uma linha: a descrição escrita por quem criou o alarme, ou a leitura da base acima
+function alarmTopic(a) {
+  return (ALARM_KB.find((k) => k.test(a)) || FALLBACK).title;
+}
+
 function parseReason(reason) {
   if (!reason) return null;
   const value = reason.match(/\[\s*([\d.]+)/);
@@ -187,11 +204,18 @@ function explainCloudWatchAlarm(a) {
   const level = kb.level(a);
   const svc = guessService(a.name);
   const actions = [];
-  if (svc) actions.push({ label: `🔍 Ver erros de ${svc}`, primary: true, onClick: () => { closeExplain(); $("alertOverlay").classList.add("hidden"); state.service = svc; loadAll(); } });
+  if (svc) actions.push({ label: `🔍 Ver erros de ${svcName(svc)}`, primary: true, onClick: () => { closeExplain(); $("alertOverlay").classList.add("hidden"); if (state.maxCard) toggleMaximize(null); state.service = svc; loadAll(); } });
   actions.push({ label: "Abrir no console AWS ↗", href: alarmConsoleUrl(a.name) });
   actions.push({ label: "✨ Gerar prompt para o Claude", onClick: () => alarmPrompt(a, kb) });
   const stateTxt = { ALARM: "em ALARM", OK: "OK", INSUFFICIENT_DATA: "sem dados" }[a.state] || a.state;
-  const why = [parseReason(a.reason), a.reason ? `<div class="muted small">Motivo informado pela AWS: ${esc(a.reason)}</div>` : "",
+  const d = a.details || {};
+  const cond = alarmCondition(a);
+  const res = (d.dimensions || []).map((x) => `${x.name}: ${x.value}`).join(" · ");
+  const why = [
+    d.description ? `<div><strong>Descrição de quem criou:</strong> ${esc(d.description)}</div>` : "",
+    res ? `<div class="small">Recurso: ${esc(res)}</div>` : "",
+    cond ? `<div class="small">Dispara quando: ${esc(cond)}</div>` : "",
+    parseReason(a.reason), a.reason ? `<div class="muted small">Motivo informado pela AWS: ${esc(a.reason)}</div>` : "",
     `<div class="muted small">Métrica: ${esc(a.namespace)} · ${esc(a.metric)} · estado ${esc(stateTxt)} desde ${esc(fmtFull(a.state_updated_at))}</div>`].filter(Boolean).join("");
   renderExplain({
     title: kb.title, badge: `<span class="pill">${esc(a.name)}</span>`, level: a.state === "OK" ? "ok" : level,

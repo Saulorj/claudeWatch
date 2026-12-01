@@ -7,8 +7,8 @@ const REPORT = {
   font: 'system-ui, -apple-system, "Segoe UI", sans-serif',
   mono: 'Consolas, "Cascadia Code", ui-monospace, monospace',
 };
-const PERIOD_LABELS = { "1h": "Última hora", "6h": "Últimas 6 horas", "24h": "Últimas 24 horas", "7d": "Últimos 7 dias", "30d": "Últimos 30 dias" };
-const PERIOD_MS = { "1h": 3.6e6, "6h": 2.16e7, "24h": 8.64e7, "7d": 6.048e8, "30d": 2.592e9 };
+const PERIOD_LABELS = { "30m": "Últimos 30 minutos", "1h": "Última hora", "6h": "Últimas 6 horas", "24h": "Últimas 24 horas", "7d": "Últimos 7 dias", "30d": "Últimos 30 dias" };
+const PERIOD_MS = { "30m": 1.8e6, "1h": 3.6e6, "6h": 2.16e7, "24h": 8.64e7, "7d": 6.048e8, "30d": 2.592e9 };
 const STATUS_TAB_LABELS = { open: "abertas", resolved: "resolvidas", ignored: "ignoradas", all: "todas" };
 
 function issueStatusLabel(it) {
@@ -103,7 +103,7 @@ function buildReport(ctx, draw, d) {
   text(`${PERIOD_LABELS[state.range]}: ${fmtFull(now - PERIOD_MS[state.range])} → ${fmtFull(now)}`, P, y, 15, { color: c("--ink-2"), weight: 600 });
   y += 24;
   const filters = [];
-  if (state.service) filters.push(`Serviço: ${state.service}`);
+  if (state.service) filters.push(`Serviço: ${svcName(state.service)}`);
   if (state.category) filters.push(`Categoria: ${CATEGORY_LABELS[state.category] || state.category}`);
   if (state.q) filters.push(`Busca: "${state.q}"`);
   text(`Filtros: ${filters.length ? filters.join("  ·  ") : "nenhum (todos os serviços e categorias)"}`, P, y, 14, { color: c("--ink-2") });
@@ -182,7 +182,7 @@ function buildReport(ctx, draw, d) {
     const [stLabel, stColor] = issueStatusLabel(it);
     x += pill(stLabel, x, y + 26, stColor) + 8;
     x += pill(it.category_label, x, y + 26, "--s1") + 10;
-    text(it.service, x, y + 27, 13, { weight: 600, color: c("--ink-2") });
+    text(svcName(it.service), x, y + 27, 13, { weight: 600, color: c("--ink-2") });
     text(`${nf.format(it.range_count)} no período · ${nf.format(it.count)} no total`, P + inner - 16, y + 27, 13,
       { weight: 700, align: "right" });
     let iy = y + 34;

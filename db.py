@@ -126,7 +126,18 @@ CREATE TABLE IF NOT EXISTS blacklist (
     last_hit_ts INTEGER,
     expires_at  INTEGER                       -- fim do bloqueio (NULL = sempre)
 );
+
+-- DE-PARA de nomes de serviço: só muda o que aparece na tela (filtros e banco usam o nome original)
+CREATE TABLE IF NOT EXISTS service_aliases (
+    service    TEXT PRIMARY KEY,              -- nome original (como vem do log group)
+    alias      TEXT NOT NULL,                 -- nome exibido
+    updated_at INTEGER NOT NULL
+);
 """
+
+
+def service_aliases(conn) -> dict:
+    return {r["service"]: r["alias"] for r in conn.execute("SELECT service, alias FROM service_aliases")}
 
 
 def now_ms() -> int:
@@ -150,6 +161,8 @@ def init() -> None:
             conn.execute("ALTER TABLE runs ADD COLUMN kind TEXT NOT NULL DEFAULT 'live'")
         if "expires_at" not in {r[1] for r in conn.execute("PRAGMA table_info(blacklist)")}:
             conn.execute("ALTER TABLE blacklist ADD COLUMN expires_at INTEGER")
+        if "details" not in {r[1] for r in conn.execute("PRAGMA table_info(alarms)")}:
+            conn.execute("ALTER TABLE alarms ADD COLUMN details TEXT")   # JSON: descrição, recurso, condição...
         if "creation_time" not in {r[1] for r in conn.execute("PRAGMA table_info(log_groups)")}:
             conn.execute("ALTER TABLE log_groups ADD COLUMN creation_time INTEGER")
             conn.execute("UPDATE log_groups SET updated_at = 0")  # força recarregar com a data de criação

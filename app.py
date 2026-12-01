@@ -30,6 +30,7 @@ from config import APP_NAME, AUTO_RELOAD, AWS_PROFILE, AWS_REGION, DB_PATH, HOST
 log = logging.getLogger("app")
 
 RANGES = {  # período -> (duração ms, tamanho do bucket ms)
+    "30m": (30 * 60_000, 60_000),
     "1h": (3_600_000, 2 * 60_000),
     "6h": (6 * 3_600_000, 10 * 60_000),
     "24h": (24 * 3_600_000, 30 * 60_000),
@@ -78,9 +79,23 @@ def api_alarms(conn) -> dict:
         "SELECT * FROM alarms ORDER BY CASE WHEN name LIKE ? THEN 1 ELSE 0 END, "
         "CASE state WHEN 'ALARM' THEN 0 WHEN 'INSUFFICIENT_DATA' THEN 1 ELSE 2 END, name",
         (AUTOSCALING_PREFIX + "%",)))
+    # Disparos vistos pelo monitor (o histórico local começa quando o monitor passou a coletar)
+    week_ago = db.now_ms() - 7 * 86_400_000
+    fired = {r["name"]: (r["last"], r["n"]) for r in conn.execute(
+        "SELECT name, MAX(ts) AS last, SUM(ts >= ?) AS n FROM alarm_history WHERE new_state = 'ALARM' GROUP BY name",
+        (week_ago,))}
     for a in items:
         a["autoscaling"] = a["name"].startswith(AUTOSCALING_PREFIX)
-    return {"items": items, "region": AWS_REGION,
+        try:
+            a["details"] = json.loads(a.get("details") or "{}")
+        except ValueError:
+            a["details"] = {}
+        last, n = fired.get(a["name"], (None, 0))
+        if a["state"] == "ALARM" and a["state_updated_at"]:
+            last = max(last or 0, a["state_updated_at"])
+        a["last_alarm_at"], a["alarms_7d"] = last, n or 0
+    since = conn.execute("SELECT MIN(started_at) FROM runs").fetchone()[0]
+    return {"items": items, "region": AWS_REGION, "history_since": since,
             "history": db.rows(conn.execute("SELECT * FROM alarm_history ORDER BY ts DESC LIMIT 30"))}
 
 
@@ -178,9 +193,11 @@ def api_issues(conn, qs):
         sql += " AND i.status = ?"
         args.append(status)
     if qs.get("q"):
-        sql += " AND (i.title LIKE ? OR i.service LIKE ? OR i.log_group LIKE ?)"
+        # acha também pelo nome dado no DE-PARA de serviços
+        sql += (" AND (i.title LIKE ? OR i.service LIKE ? OR i.log_group LIKE ? OR i.service IN "
+                "(SELECT service FROM service_aliases WHERE alias LIKE ?))")
         like = f"%{qs['q']}%"
-        args += [like, like, like]
+        args += [like, like, like, like]
     order = "range_count DESC" if qs.get("sort") == "count" else "range_last DESC"
     sql += f" GROUP BY i.fingerprint ORDER BY {order} LIMIT 300"
     items = db.rows(conn.execute(sql, args))
@@ -376,6 +393,8 @@ def api_logs_count(conn, qs) -> dict:
 def logs_text(conn, qs) -> tuple[str, str]:
     """Todas as ocorrências guardadas no período, em ordem cronológica, com um resumo por issue no topo."""
     where, args, start, end = _logs_where(qs)
+    aliases = db.service_aliases(conn)
+    svc = lambda name: f"{aliases[name]} ({name})" if name in aliases else name
     fmt = lambda ms: datetime.fromtimestamp(ms / 1000).strftime("%d/%m/%Y %H:%M:%S")
     summary = conn.execute(
         "SELECT i.title, i.service, i.category, COUNT(*) AS n FROM events e JOIN issues i ON i.fingerprint = "
@@ -384,7 +403,7 @@ def logs_text(conn, qs) -> tuple[str, str]:
     out = io.StringIO()
     out.write(f"{APP_NAME} — logs de erro guardados localmente\n")
     out.write(f"Período: {fmt(start)} até {fmt(end)}\n")
-    filters = [f"serviço = {qs['service']}" if qs.get("service") else "",
+    filters = [f"serviço = {svc(qs['service'])}" if qs.get("service") else "",
                f"categoria = {fp.CATEGORIES.get(qs['category'], qs['category'])}" if qs.get("category") else "",
                "sem warnings" if qs.get("warnings", "1") != "1" else "",
                "inclui issues ignoradas" if qs.get("ignored") == "1" else ""]
@@ -393,14 +412,14 @@ def logs_text(conn, qs) -> tuple[str, str]:
               + (f" (mostrando as {LOGS_EXPORT_MAX} mais recentes)" if total > LOGS_EXPORT_MAX else "") + "\n")
     out.write(f"Exportado em: {fmt(db.now_ms())}\n\nRESUMO POR ISSUE\n")
     for r in summary:
-        out.write(f"  {r['n']:>7}  [{fp.CATEGORIES.get(r['category'], r['category'])}] {r['service']} — {r['title']}\n")
+        out.write(f"  {r['n']:>7}  [{fp.CATEGORIES.get(r['category'], r['category'])}] {svc(r['service'])} — {r['title']}\n")
     rows = conn.execute(
         "SELECT * FROM (SELECT e.ts, e.service, e.category, e.log_group, e.log_stream, e.message, i.title "
         "FROM events e JOIN issues i ON i.fingerprint = e.fingerprint" + where +
         " ORDER BY e.ts DESC LIMIT ?) ORDER BY ts", args + [LOGS_EXPORT_MAX])
     for e in rows:
         out.write(f"\n{'=' * 100}\n{fmt(e['ts'])} · {fp.CATEGORIES.get(e['category'], e['category'])} · "
-                  f"{e['service']} · {e['log_group']} · {e['log_stream']}\nIssue: {e['title']}\n{'-' * 100}\n")
+                  f"{svc(e['service'])} · {e['log_group']} · {e['log_stream']}\nIssue: {e['title']}\n{'-' * 100}\n")
         out.write(e["message"].rstrip() + "\n")
     name = (f"logs-{datetime.fromtimestamp(start / 1000):%Y%m%d-%H%M}"
             f"-a-{datetime.fromtimestamp(end / 1000):%Y%m%d-%H%M}.txt")
@@ -420,7 +439,9 @@ def issue_log_text(conn, fingerprint):
     out.write(f"Fingerprint: {fingerprint}\n")
     out.write(f"Categoria: {fp.CATEGORIES.get(issue['category'], issue['category'])} · "
               f"Tipo: {fp.kind_of(issue['log_group'])}\n")
-    out.write(f"Serviço: {issue['service']}\nLog group: {issue['log_group']}\nStatus: {issue['status']}\n")
+    alias = db.service_aliases(conn).get(issue["service"])
+    service = f"{alias} ({issue['service']})" if alias else issue["service"]
+    out.write(f"Serviço: {service}\nLog group: {issue['log_group']}\nStatus: {issue['status']}\n")
     out.write(f"Ocorrências (total): {issue['count']} · guardadas localmente: {len(events)}\n")
     out.write(f"Primeira vez: {fmt(issue['first_seen'])} · Última vez: {fmt(issue['last_seen'])}\n")
     if issue["resolved_at"]:
@@ -432,6 +453,27 @@ def issue_log_text(conn, fingerprint):
         out.write(f"\n{'=' * 100}\n#{i} · {fmt(e['ts'])} · {e['log_group']} · {e['log_stream']}\n{'-' * 100}\n")
         out.write(e["message"].rstrip() + "\n")
     return out.getvalue()
+
+
+SERVICE_ALIAS_MAX = 80
+
+
+def api_service_alias_save(conn, body) -> dict:
+    """Renomeia um serviço na tela; nome vazio (ou igual ao original) restaura o nome original."""
+    service = str(body.get("service") or "").strip()
+    alias = " ".join(str(body.get("alias") or "").split())
+    if not service:
+        raise ValueError("Serviço não informado")
+    if len(alias) > SERVICE_ALIAS_MAX:
+        raise ValueError(f"O nome pode ter no máximo {SERVICE_ALIAS_MAX} caracteres")
+    if not alias or alias == service:
+        conn.execute("DELETE FROM service_aliases WHERE service = ?", (service,))
+    else:
+        conn.execute("INSERT INTO service_aliases(service, alias, updated_at) VALUES (?, ?, ?) "
+                     "ON CONFLICT(service) DO UPDATE SET alias = excluded.alias, updated_at = excluded.updated_at",
+                     (service, alias, db.now_ms()))
+    conn.commit()
+    return {"items": db.service_aliases(conn)}
 
 
 def api_event(conn, event_id):
@@ -612,6 +654,8 @@ class Handler(BaseHTTPRequestHandler):
                     return self._send(200, api_alerts(conn))
                 if path == "/api/blacklist":
                     return self._send(200, {"items": blacklist.list_entries(conn)})
+                if path == "/api/service-aliases":
+                    return self._send(200, {"items": db.service_aliases(conn)})
                 if path == "/api/logs/count":
                     return self._send(200, api_logs_count(conn, qs))
                 if path == "/api/logs.txt":
@@ -685,6 +729,8 @@ class Handler(BaseHTTPRequestHandler):
                                                                    b.get("days")))
                     return self._send(200, blacklist.add_text(conn, b.get("text", ""), b.get("service", ""),
                                                               b.get("note", ""), b.get("days")))
+                if path == "/api/service-aliases":
+                    return self._send(200, api_service_alias_save(conn, self._body()))
                 m = re.fullmatch(r"/api/blacklist/(\d+)/delete", path)
                 if m:
                     blacklist.remove(conn, int(m.group(1)))

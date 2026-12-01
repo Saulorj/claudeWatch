@@ -47,7 +47,7 @@ async function updateExportCount() {
 }
 
 function openExport() {
-  const parts = [state.service && `serviço ${state.service}`, state.category && `categoria ${CATEGORY_LABELS[state.category] || state.category}`].filter(Boolean);
+  const parts = [state.service && `serviço ${svcName(state.service)}`, state.category && `categoria ${CATEGORY_LABELS[state.category] || state.category}`].filter(Boolean);
   $("exportFiltersWrap").classList.toggle("hidden", !parts.length);
   $("exportFiltersLabel").textContent = `Só os filtros da tela (${parts.join(", ")})`;
   $("exportModal").classList.add("show");

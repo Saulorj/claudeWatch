@@ -3,6 +3,7 @@
 Uso:  python app.py --demo      (gera o banco de demonstração e abre o painel, sem acessar a AWS)
 """
 import hashlib
+import json
 import random
 import sqlite3
 from pathlib import Path
@@ -71,6 +72,29 @@ ALARMS = [
     ("inventory-sync-errors", "INSUFFICIENT_DATA", "AWS/Lambda", "Errors", "Insufficient Data"),
 ]
 
+def _d(desc, dims, stat, period, evals, dps, threshold, cmp, actions, unit=""):
+    return {"description": desc, "dimensions": [{"name": k, "value": v} for k, v in dims], "statistic": stat,
+            "period": period, "evaluation_periods": evals, "datapoints_to_alarm": dps, "threshold": threshold,
+            "comparison": cmp, "alarm_actions": actions, "unit": unit}
+
+
+DEMO_ALARM_DETAILS = {
+    "checkout-api-5xx-rate": _d("Erros 5xx no checkout acima do normal", [("LoadBalancer", "app/checkout-alb/1a2b3c"),
+                                ("TargetGroup", "targetgroup/checkout-tg/4d5e6f")], "Sum", 60, 3, 2, 10.0,
+                                "GreaterThanThreshold", ["alertas-plantao"]),
+    "orders-db-connections": _d("", [("DBInstanceIdentifier", "orders-db")], "Average", 300, 2, 2, 180.0,
+                                "GreaterThanOrEqualToThreshold", ["alertas-banco"]),
+    "payments-dlq-messages": _d("Mensagens de pagamento que falharam 3 vezes", [("QueueName", "payments-dlq")],
+                                "Maximum", 300, 1, 1, 0.0, "GreaterThanThreshold", ["alertas-plantao"]),
+    "storefront-latency-p95": _d("", [("LoadBalancer", "app/storefront-alb/9z8y7x")], "p95", 300, 3, 3, 1.5,
+                                 "GreaterThanThreshold", [], "Seconds"),
+    "auth-service-healthy-hosts": _d("", [("TargetGroup", "targetgroup/auth-tg/aa11bb"),
+                                     ("LoadBalancer", "app/auth-alb/cc22dd")], "Minimum", 60, 2, 2, 1.0,
+                                     "LessThanThreshold", ["alertas-plantao"]),
+    "inventory-sync-errors": _d("", [("FunctionName", "inventory-sync")], "Sum", 300, 1, 1, 0.0,
+                                "GreaterThanThreshold", []),
+}
+
 EXTRA_GROUPS = ["/aws/lambda/cart-api", "/aws/lambda/search-indexer", "/aws/lambda/coupon-validator",
                 "/ecs/admin-panel", "/aws/lambda/webhooks-receiver", "/aws/lambda/email-templates"]
 
@@ -127,9 +151,16 @@ def build(path: Path, seed: int = 7) -> Path:
                       times[0], now - 3 * DAY if status == "resolved" else None, regressed))
 
     for name, state, ns, metric, reason in ALARMS:
-        conn.execute("INSERT INTO alarms(name, state, reason, namespace, metric, state_updated_at, seen_at) "
-                     "VALUES (?,?,?,?,?,?,?)", (name, state, reason, ns, metric,
-                                                 now - (25 * 60_000 if state == "ALARM" else 2 * DAY), now))
+        details = {**DEMO_ALARM_DETAILS.get(name, {}), "metrics": [], "composite": False, "rule": "",
+                   "actions_enabled": True, "ok_actions": [], "treat_missing": "missing"}
+        conn.execute("INSERT INTO alarms(name, state, reason, namespace, metric, state_updated_at, seen_at, details) "
+                     "VALUES (?,?,?,?,?,?,?,?)", (name, state, reason, ns, metric,
+                                                   now - (25 * 60_000 if state == "ALARM" else 2 * DAY), now,
+                                                   json.dumps(details)))
+    for i, (name, *_rest) in enumerate(ALARMS[:3]):   # alguns disparos antigos, para o histórico
+        for k in range(i + 1):
+            conn.execute("INSERT INTO alarm_history(name, old_state, new_state, reason, ts) VALUES (?,?,?,?,?)",
+                         (name, "OK", "ALARM", "Threshold Crossed", now - (k + 1) * DAY - i * HOUR))
     for i in range(12):
         start = now - i * 5 * 60_000
         conn.execute("INSERT INTO runs(kind, started_at, finished_at, window_start, window_end, groups, rows_found, "
